@@ -1,3 +1,4 @@
+import json
 import random
 import re
 import urllib.parse
@@ -14,6 +15,144 @@ from ..utils import (
     url_or_none,
     urlencode_postdata,
 )
+from ..utils.traversal import traverse_obj
+
+
+class NPOStartIE(InfoExtractor):
+    IE_NAME = 'npo.nl:start'
+    _VALID_URL = r'https?://(?:www\.)?npo\.nl/start/(?:[^/]+/)*(?:afspelen/(?P<id>[^/?#&]+)|(?P<slug>[^/?#&]+)/afspelen/?(?:[?#]|$))'
+
+    _TESTS = [{
+        'url': 'https://npo.nl/start/afspelen/zwart-geld-de-toekomst-komt-uit-afrika',
+        'info_dict': {
+            'id': 'VPWON_1169289',
+            'ext': 'mp4',
+            'title': 'Zwart geld: de toekomst komt uit Afrika',
+            'description': 'md5:52cf4eefbc96fffcbdc06d024147abea',
+            'duration': 3000,
+            'channel_id': 'NED2',
+            'uploader_id': 'NED2',
+        },
+        'params': {
+            'skip_download': True,
+        },
+    }, {
+        'url': 'https://npo.nl/start/afspelen/de-slimste-mens_1246',
+        'only_matching': True,
+    }, {
+        'url': 'https://npo.nl/start/serie/elixer/seizoen-1/elixer/afspelen',
+        'only_matching': True,
+    }, {
+        'url': 'https://npo.nl/start/serie/2doc/seizoen-10_1/2doc-onzichtbaar/afspelen',
+        'only_matching': True,
+    }]
+
+    def _extract_from_token(self, video_id, token):
+        formats = []
+        thumbnails = []
+        subtitles = {}
+        metadata = {}
+
+        for profile_name in ('dash', 'hls', 'smooth'):
+            profile = self._download_json(
+                'https://prod.npoplayer.nl/stream-link',
+                video_id,
+                f'Downloading {profile_name} profile JSON',
+                data=json.dumps({'profileName': profile_name}).encode(),
+                headers={
+                    'Authorization': token,
+                    'Content-Type': 'application/json',
+                },
+                fatal=False,
+            )
+            if not profile:
+                continue
+
+            meta = profile.get('metadata')
+            if meta and not metadata:
+                metadata = meta
+
+            stream_url = traverse_obj(profile, ('stream', 'streamURL'))
+            if not stream_url:
+                continue
+            stream_ext = determine_ext(stream_url)
+            if stream_ext == 'mpd':
+                formats.extend(self._extract_mpd_formats(
+                    stream_url, video_id, mpd_id='dash', fatal=False))
+            elif stream_ext == 'm3u8':
+                formats.extend(self._extract_m3u8_formats(
+                    stream_url, video_id, ext='mp4',
+                    entry_protocol='m3u8_native', m3u8_id='hls', fatal=False))
+            elif re.search(r'\.isml?/Manifest', stream_url):
+                formats.extend(self._extract_ism_formats(
+                    stream_url, video_id, ism_id='mss', fatal=False))
+            else:
+                formats.append({'url': stream_url})
+
+            for subtitle in traverse_obj(profile, ('assets', 'subtitles')) or []:
+                lang = subtitle.get('iso') or 'nl'
+                sub_url = subtitle.get('location')
+                if sub_url:
+                    subtitles.setdefault(lang, []).append({
+                        'url': sub_url,
+                        'name': subtitle.get('name'),
+                    })
+
+        thumbnail = metadata.get('poster')
+        if thumbnail:
+            thumbnails.append({'url': thumbnail})
+
+        return {
+            'id': video_id,
+            'title': metadata.get('title'),
+            'description': metadata.get('description'),
+            'channel_id': metadata.get('channel'),
+            'uploader_id': metadata.get('channel'),
+            'duration': int_or_none(metadata.get('duration'), scale=1000),
+            'genres': traverse_obj(metadata, ('genres', ..., {str})),
+            'formats': formats,
+            'thumbnails': thumbnails,
+            'subtitles': subtitles,
+        }
+
+    def _real_extract(self, url):
+        mobj = self._match_valid_url(url)
+        slug = mobj.group('id') or mobj.group('slug')
+        metadata = self._download_json(
+            f'https://npo.nl/start/api/domain/program-detail?slug={slug}',
+            slug, 'Downloading program details')
+        product_id = metadata['productId']
+
+        token = self._download_json(
+            f'https://npo.nl/start/api/domain/player-token?productId={product_id}',
+            product_id, 'Downloading player token')['jwt']
+
+        data = self._extract_from_token(product_id, token)
+
+        thumbnails = data.get('thumbnails') or []
+        for image in traverse_obj(metadata, ('images', ...,)) or []:
+            img_url = image.get('url')
+            if img_url:
+                thumbnails.append({
+                    'id': image.get('guid'),
+                    'url': img_url,
+                })
+                break
+
+        data.update(traverse_obj(metadata, {
+            'title': ('title', {str}),
+            'episode': ('title', {str}),
+            'episode_number': ('programKey', {int_or_none}),
+            'description': ('synopsis', ('long', 'short', 'brief'), {str}, any),
+            'series': ('series', 'title', {str}),
+            'series_id': ('series', 'guid', {str}),
+            'season_number': ('season', 'seasonKey', {int_or_none}),
+            'season_id': ('season', 'guid', {str}),
+            'release_timestamp': ('firstBroadcastDate', {int_or_none}),
+            'timestamp': ('publishedDateTime', {int_or_none}),
+        }))
+        data['thumbnails'] = thumbnails
+        return data
 
 
 class NPOIE(InfoExtractor):
@@ -199,7 +338,7 @@ class NPOIE(InfoExtractor):
     @classmethod
     def suitable(cls, url):
         return (False if any(ie.suitable(url)
-                for ie in (NPOLiveIE, NPORadioIE, NPORadioFragmentIE))
+                for ie in (NPOStartIE, NPOLiveIE, NPORadioIE, NPORadioFragmentIE))
                 else super().suitable(url))
 
     def _real_extract(self, url):
