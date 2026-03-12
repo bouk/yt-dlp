@@ -1,3 +1,4 @@
+import json
 import random
 import re
 import urllib.parse
@@ -358,68 +359,59 @@ class NPOStartIE(InfoExtractor):
 
         product_id = program['productId']
 
-        self._request_webpage(
-            'https://www.npostart.nl/api/token', product_id,
-            'Downloading token', headers={
-                'Referer': url,
-                'X-Requested-With': 'XMLHttpRequest',
-            })
+        token = self._download_json(
+            f'https://npo.nl/start/api/domain/player-token?productId={product_id}',
+            product_id, 'Downloading player token')
+        jwt = token['jwt']
 
-        player = self._download_json(
-            f'https://www.npostart.nl/player/{product_id}', product_id,
-            'Downloading player JSON', data=urlencode_postdata({
-                'autoplay': 0,
-                'share': 1,
-                'pageUrl': url,
-                'hasAdConsent': 0,
-            }), headers={
-                'x-xsrf-token': try_call(lambda: urllib.parse.unquote(
-                    self._get_cookies('https://www.npostart.nl')['XSRF-TOKEN'].value)),
-            })
-
-        player_token = player['token']
-
-        drm = False
-        format_urls = set()
         formats = []
-        for profile in ('hls', 'dash-widevine', 'dash-playready', 'smooth'):
-            streams = self._download_json(
-                f'https://start-player.npo.nl/video/{product_id}/streams',
-                product_id, f'Downloading {profile} profile JSON', fatal=False,
-                query={
-                    'profile': profile,
-                    'quality': 'npoplus',
-                    'tokenId': player_token,
-                    'streamType': 'broadcast',
-                }, data=b'')
-            if not streams:
+        subtitles = {}
+        drm = False
+        for profile_name in ('dash', 'hls'):
+            stream_link = self._download_json(
+                'https://prod.npoplayer.nl/stream-link', product_id,
+                f'Downloading {profile_name} stream link', fatal=False,
+                data=json.dumps({
+                    'profileName': profile_name,
+                    'drmType': 'widevine',
+                    'referrerUrl': 'https://npo.nl/',
+                }).encode(),
+                headers={
+                    'Content-Type': 'application/json',
+                    'Authorization': jwt,
+                })
+            if not stream_link:
                 continue
-            stream = streams.get('stream')
-            if not isinstance(stream, dict):
+
+            stream = stream_link.get('stream') or {}
+            stream_url = url_or_none(stream.get('streamURL'))
+            if not stream_url:
                 continue
-            stream_url = url_or_none(stream.get('src'))
-            if not stream_url or stream_url in format_urls:
-                continue
-            format_urls.add(stream_url)
-            if stream.get('protection') is not None or stream.get('keySystemOptions') is not None:
+
+            has_drm = stream.get('drmToken') or stream.get('drmType')
+            if has_drm:
                 drm = True
-                continue
-            stream_type = stream.get('type')
+                if not self.get_param('allow_unplayable_formats'):
+                    continue
+
             stream_ext = determine_ext(stream_url)
-            if stream_type == 'application/dash+xml' or stream_ext == 'mpd':
+            if stream_ext == 'mpd':
                 formats.extend(self._extract_mpd_formats(
                     stream_url, product_id, mpd_id='dash', fatal=False))
-            elif stream_type == 'application/vnd.apple.mpegurl' or stream_ext == 'm3u8':
+            elif stream_ext == 'm3u8':
                 formats.extend(self._extract_m3u8_formats(
                     stream_url, product_id, ext='mp4',
                     entry_protocol='m3u8_native', m3u8_id='hls', fatal=False))
-            elif re.search(r'\.isml?/Manifest', stream_url):
-                formats.extend(self._extract_ism_formats(
-                    stream_url, product_id, ism_id='mss', fatal=False))
             else:
-                formats.append({
-                    'url': stream_url,
-                })
+                formats.append({'url': stream_url})
+
+            if not subtitles:
+                for sub in (stream_link.get('assets') or {}).get('subtitles') or []:
+                    sub_url = url_or_none(sub.get('location'))
+                    if sub_url:
+                        subtitles.setdefault(sub.get('iso') or 'nl', []).append({
+                            'url': sub_url,
+                        })
 
         if not formats:
             if not self.get_param('allow_unplayable_formats') and drm:
@@ -442,6 +434,7 @@ class NPOStartIE(InfoExtractor):
             'timestamp': int_or_none(program.get('publishedDateTime')),
             'series': series.get('title'),
             'season_number': int_or_none(season.get('seasonKey')),
+            'subtitles': subtitles,
             'formats': formats,
         }
 
