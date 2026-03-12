@@ -1368,6 +1368,7 @@ from .npo import (
     NPOLiveIE,
     NPORadioFragmentIE,
     NPORadioIE,
+    NPOStartIE,
     SchoolTVIE,
 )
 from .npr import NprIE

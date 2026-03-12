@@ -199,7 +199,7 @@ class NPOIE(InfoExtractor):
     @classmethod
     def suitable(cls, url):
         return (False if any(ie.suitable(url)
-                for ie in (NPOLiveIE, NPORadioIE, NPORadioFragmentIE))
+                for ie in (NPOStartIE, NPOLiveIE, NPORadioIE, NPORadioFragmentIE))
                 else super().suitable(url))
 
     def _real_extract(self, url):
@@ -322,6 +322,128 @@ class NPOIE(InfoExtractor):
                     }, info)
 
         return info
+
+
+class NPOStartIE(InfoExtractor):
+    IE_NAME = 'npo.nl:start'
+    _VALID_URL = r'https?://(?:www\.)?npo\.nl/start/(?P<path>(?:serie/[^/]+/[^/]+/)?afspelen/(?P<id>[^/?#&]+))'
+    _TESTS = [{
+        'url': 'https://npo.nl/start/afspelen/de-slimste-mens_1246',
+        'info_dict': {
+            'id': 'KN_1738387',
+            'ext': 'mp4',
+            'title': 'Spelers: Maarten van Rossum, Roxanne Kwant, René Karst',
+            'description': 'Spelers: Maarten van Rossum, Roxanne Kwant en René Karst.',
+            'duration': 2600,
+            'series': 'De slimste mens',
+            'season_number': 29,
+            'thumbnail': r're:^https?://assets-start\.npo\.nl/',
+            'timestamp': 1771879500,
+        },
+        'params': {
+            'skip_download': True,
+        },
+    }, {
+        'url': 'https://npo.nl/start/serie/de-slimste-mens/seizoen-29/afspelen/de-slimste-mens_1246',
+        'only_matching': True,
+    }]
+
+    def _real_extract(self, url):
+        slug = self._match_id(url)
+
+        program = self._download_json(
+            'https://npo.nl/start/api/domain/program-detail',
+            slug, 'Downloading program details',
+            query={'slug': slug})
+
+        product_id = program['productId']
+
+        self._request_webpage(
+            'https://www.npostart.nl/api/token', product_id,
+            'Downloading token', headers={
+                'Referer': url,
+                'X-Requested-With': 'XMLHttpRequest',
+            })
+
+        player = self._download_json(
+            f'https://www.npostart.nl/player/{product_id}', product_id,
+            'Downloading player JSON', data=urlencode_postdata({
+                'autoplay': 0,
+                'share': 1,
+                'pageUrl': url,
+                'hasAdConsent': 0,
+            }), headers={
+                'x-xsrf-token': try_call(lambda: urllib.parse.unquote(
+                    self._get_cookies('https://www.npostart.nl')['XSRF-TOKEN'].value)),
+            })
+
+        player_token = player['token']
+
+        drm = False
+        format_urls = set()
+        formats = []
+        for profile in ('hls', 'dash-widevine', 'dash-playready', 'smooth'):
+            streams = self._download_json(
+                f'https://start-player.npo.nl/video/{product_id}/streams',
+                product_id, f'Downloading {profile} profile JSON', fatal=False,
+                query={
+                    'profile': profile,
+                    'quality': 'npoplus',
+                    'tokenId': player_token,
+                    'streamType': 'broadcast',
+                }, data=b'')
+            if not streams:
+                continue
+            stream = streams.get('stream')
+            if not isinstance(stream, dict):
+                continue
+            stream_url = url_or_none(stream.get('src'))
+            if not stream_url or stream_url in format_urls:
+                continue
+            format_urls.add(stream_url)
+            if stream.get('protection') is not None or stream.get('keySystemOptions') is not None:
+                drm = True
+                continue
+            stream_type = stream.get('type')
+            stream_ext = determine_ext(stream_url)
+            if stream_type == 'application/dash+xml' or stream_ext == 'mpd':
+                formats.extend(self._extract_mpd_formats(
+                    stream_url, product_id, mpd_id='dash', fatal=False))
+            elif stream_type == 'application/vnd.apple.mpegurl' or stream_ext == 'm3u8':
+                formats.extend(self._extract_m3u8_formats(
+                    stream_url, product_id, ext='mp4',
+                    entry_protocol='m3u8_native', m3u8_id='hls', fatal=False))
+            elif re.search(r'\.isml?/Manifest', stream_url):
+                formats.extend(self._extract_ism_formats(
+                    stream_url, product_id, ism_id='mss', fatal=False))
+            else:
+                formats.append({
+                    'url': stream_url,
+                })
+
+        if not formats:
+            if not self.get_param('allow_unplayable_formats') and drm:
+                self.report_drm(product_id)
+
+        images = program.get('images')
+        thumbnail = None
+        if isinstance(images, list) and images:
+            thumbnail = url_or_none(images[0].get('url'))
+
+        season = program.get('season') or {}
+        series = program.get('series') or {}
+
+        return {
+            'id': product_id,
+            'title': program.get('title'),
+            'description': (program.get('synopsis') or {}).get('long') or (program.get('synopsis') or {}).get('short'),
+            'thumbnail': thumbnail,
+            'duration': int_or_none(program.get('durationInSeconds')),
+            'timestamp': int_or_none(program.get('publishedDateTime')),
+            'series': series.get('title'),
+            'season_number': int_or_none(season.get('seasonKey')),
+            'formats': formats,
+        }
 
 
 class NPOLiveIE(InfoExtractor):
